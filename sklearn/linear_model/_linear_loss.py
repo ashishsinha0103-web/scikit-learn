@@ -41,19 +41,23 @@ class LinearModelLoss:
 
     Note that raw_prediction is also known as linear predictor.
 
-    The loss is the average of per sample losses and includes a term for L2
+    The loss is the average of per sample losses and includes a term for L1 and L2
     regularization::
 
         loss = 1 / s_sum * sum_i s_i loss(y_i, X_i @ coef + intercept)
                + 1/2 * l2_reg_strength * ||coef||_2^2
+               + l1_reg_strength * ||coef||_1
 
     with sample weights s_i=1 if sample_weight=None and s_sum=sum_i s_i.
+    Note that the L1 penalty is not taken into account for gradient and hessian.
 
     Gradient and hessian, for simplicity without intercept, are::
 
         gradient = 1 / s_sum * X.T @ loss.gradient + l2_reg_strength * coef
         hessian = 1 / s_sum * X.T @ diag(loss.hessian) @ X
                   + l2_reg_strength * identity
+
+    The L1 penalty NEVER enters gradient or hessian, only loss.
 
     Conventions:
         if fit_intercept:
@@ -207,8 +211,17 @@ class LinearModelLoss:
 
         return weights, intercept, raw_prediction
 
+    def l1_penalty(self, weights, l1_reg_strength):
+        """Compute L1 penalty term l1_reg_strength * ||w||_1."""
+        if weights.ndim != 1:
+            # L1/L1 norm
+            norm1_w = np.sum(np.abs(weights))
+        else:
+            norm1_w = np.linalg.norm(weights, ord=1)
+        return l1_reg_strength * norm1_w
+
     def l2_penalty(self, weights, l2_reg_strength):
-        """Compute L2 penalty term l2_reg_strength/2 *||w||_2^2."""
+        """Compute L2 penalty term l2_reg_strength / 2 * ||w||_2^2."""
         norm2_w = weights @ weights if weights.ndim == 1 else squared_norm(weights)
         return 0.5 * l2_reg_strength * norm2_w
 
@@ -218,6 +231,7 @@ class LinearModelLoss:
         X,
         y,
         sample_weight=None,
+        l1_reg_strength=0.0,
         l2_reg_strength=0.0,
         n_threads=1,
         raw_prediction=None,
@@ -237,6 +251,8 @@ class LinearModelLoss:
             Observed, true target values.
         sample_weight : None or contiguous array of shape (n_samples,), default=None
             Sample weights.
+        l1_reg_strength : float, default=0.0
+            L1 regularization strength
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
@@ -264,7 +280,11 @@ class LinearModelLoss:
         )
         loss = np.average(loss, weights=sample_weight)
 
-        return loss + self.l2_penalty(weights, l2_reg_strength)
+        if l1_reg_strength > 0:
+            loss += self.l1_penalty(weights, l1_reg_strength)
+        if l2_reg_strength > 0:
+            loss += self.l2_penalty(weights, l2_reg_strength)
+        return loss
 
     def loss_gradient(
         self,
@@ -272,6 +292,7 @@ class LinearModelLoss:
         X,
         y,
         sample_weight=None,
+        l1_reg_strength=0.0,
         l2_reg_strength=0.0,
         n_threads=1,
         raw_prediction=None,
@@ -291,6 +312,8 @@ class LinearModelLoss:
             Observed, true target values.
         sample_weight : None or contiguous array of shape (n_samples,), default=None
             Sample weights.
+        l1_reg_strength : float, default=0.0
+            L1 regularization strength
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
@@ -324,7 +347,10 @@ class LinearModelLoss:
         )
         sw_sum = n_samples if sample_weight is None else np.sum(sample_weight)
         loss = loss.sum() / sw_sum
-        loss += self.l2_penalty(weights, l2_reg_strength)
+        if l1_reg_strength > 0:
+            loss += self.l1_penalty(weights, l1_reg_strength)
+        if l2_reg_strength > 0:
+            loss += self.l2_penalty(weights, l2_reg_strength)
 
         grad_pointwise /= sw_sum
 
@@ -344,12 +370,15 @@ class LinearModelLoss:
 
         return loss, grad
 
+    # Note: From here on, l1_reg_strength is unused. But we want to ensure the same
+    # function signature across all those functions.
     def gradient(
         self,
         coef,
         X,
         y,
         sample_weight=None,
+        l1_reg_strength=0.0,
         l2_reg_strength=0.0,
         n_threads=1,
         raw_prediction=None,
@@ -369,6 +398,8 @@ class LinearModelLoss:
             Observed, true target values.
         sample_weight : None or contiguous array of shape (n_samples,), default=None
             Sample weights.
+        l1_reg_strength : float, default=0.0
+            Unused L1 regularization strength.
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
@@ -423,6 +454,7 @@ class LinearModelLoss:
         X,
         y,
         sample_weight=None,
+        l1_reg_strength=0.0,
         l2_reg_strength=0.0,
         n_threads=1,
         gradient_out=None,
@@ -446,6 +478,8 @@ class LinearModelLoss:
             Observed, true target values.
         sample_weight : None or contiguous array of shape (n_samples,), default=None
             Sample weights.
+        l1_reg_strength : float, default=0.0
+            Unused L1 regularization strength.
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
@@ -688,7 +722,14 @@ class LinearModelLoss:
         return grad, hess, hessian_warning
 
     def gradient_hessian_product(
-        self, coef, X, y, sample_weight=None, l2_reg_strength=0.0, n_threads=1
+        self,
+        coef,
+        X,
+        y,
+        sample_weight=None,
+        l1_reg_strength=0.0,
+        l2_reg_strength=0.0,
+        n_threads=1,
     ):
         """Computes gradient and hessp (hessian product function) w.r.t. coef.
 
@@ -705,6 +746,8 @@ class LinearModelLoss:
             Observed, true target values.
         sample_weight : None or contiguous array of shape (n_samples,), default=None
             Sample weights.
+        l1_reg_strength : float, default=0.0
+            Unused L1 regularization strength.
         l2_reg_strength : float, default=0.0
             L2 regularization strength
         n_threads : int, default=1
